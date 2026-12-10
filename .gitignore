@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-ssr/
+*.local
+
+# Environment & secrets (NEVER commit secrets)
+.env
+.env.local
+.env.*.local
+
+# Supabase local temp
+supabase/.temp/
+supabase/.branches/
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.log
+playwright-report/
+test-results/
