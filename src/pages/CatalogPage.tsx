@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Archive,
@@ -9,6 +9,7 @@ import {
   RotateCcw,
   ScanLine,
   Search,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
@@ -22,7 +23,10 @@ import {
   type ProductCodeInput,
   type SavedProductSummary,
 } from '@/components/ProductFormModal';
+import type { PriceHistoryTarget } from '@/components/ProductPriceHistoryModal';
 import { Badge } from '@/components/ui/Badge';
+
+const ProductPriceHistoryModal = lazy(() => import('@/components/ProductPriceHistoryModal'));
 import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/Card';
 import { Input } from '@/components/ui/Input';
@@ -93,6 +97,7 @@ export function CatalogPage() {
   const [attachTargetProductId, setAttachTargetProductId] = useState('');
 
   const [editorOpen, setEditorOpen] = useState(false);
+  const [historyTarget, setHistoryTarget] = useState<PriceHistoryTarget | null>(null);
   const [editingProduct, setEditingProduct] = useState<ProductListRow | null>(null);
   const [initialCode, setInitialCode] = useState<ProductCodeInput | undefined>(undefined);
 
@@ -447,22 +452,41 @@ export function CatalogPage() {
                         </Badge>
                       </td>
                       <td className="py-2.5 text-right">
-                        {canWrite ? (
-                          <div className="inline-flex gap-1">
-                            <Button size="sm" variant="ghost" onClick={() => openEditModal(p)}>
-                              Editar
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              disabled={!isOnline}
-                              onClick={() => void handleToggleArchive(p)}
-                              aria-label={p.is_active ? 'Archivar' : 'Reactivar'}
-                            >
-                              {p.is_active ? <Archive className="h-4 w-4" /> : <RotateCcw className="h-4 w-4" />}
-                            </Button>
-                          </div>
-                        ) : null}
+                        <div className="inline-flex items-center gap-1">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            title="Ver historial de costo y venta"
+                            onClick={() =>
+                              setHistoryTarget({
+                                id: p.id,
+                                sku: p.sku,
+                                name: p.name,
+                                sale_price: Number(p.sale_price),
+                                reference_cost: Number(p.reference_cost),
+                              })
+                            }
+                          >
+                            <TrendingUp className="h-4 w-4" />
+                            <span className="hidden sm:inline">Historial</span>
+                          </Button>
+                          {canWrite ? (
+                            <>
+                              <Button size="sm" variant="ghost" onClick={() => openEditModal(p)}>
+                                Editar
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={!isOnline}
+                                onClick={() => void handleToggleArchive(p)}
+                                aria-label={p.is_active ? 'Archivar' : 'Reactivar'}
+                              >
+                                {p.is_active ? <Archive className="h-4 w-4" /> : <RotateCcw className="h-4 w-4" />}
+                              </Button>
+                            </>
+                          ) : null}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -595,6 +619,15 @@ export function CatalogPage() {
           void loadProducts();
         }}
       />
+
+      {historyTarget ? (
+        <Suspense fallback={null}>
+          <ProductPriceHistoryModal
+            product={historyTarget}
+            onClose={() => setHistoryTarget(null)}
+          />
+        </Suspense>
+      ) : null}
 
       {catModalOpen ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4" role="dialog" aria-modal="true">

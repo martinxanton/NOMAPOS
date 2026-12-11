@@ -21,11 +21,15 @@ export function ProductPicker({
   selected,
   placeholder = 'Buscar producto por nombre, SKU o código...',
   priceMode = 'sale',
+  context = 'catalog',
+  initialReferenceCost,
   onSelect,
 }: {
   selected: PickedProduct | null;
   placeholder?: string;
   priceMode?: 'sale' | 'cost';
+  context?: 'catalog' | 'purchase';
+  initialReferenceCost?: number;
   onSelect: (product: PickedProduct) => void;
 }) {
   const { activeBusiness, hasPermission, isOnline } = useAuth();
@@ -227,6 +231,8 @@ export function ProductPicker({
         open={createOpen}
         initialName={initialName}
         initialCode={initialCode}
+        initialReferenceCost={initialReferenceCost}
+        context={context}
         onClose={() => setCreateOpen(false)}
         onSaved={handleCreated}
       />

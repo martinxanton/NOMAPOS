@@ -75,6 +75,7 @@ export function ProductFormModal({
   initialName = '',
   initialCode,
   initialReferenceCost,
+  context = 'catalog',
   onClose,
   onSaved,
 }: {
@@ -83,6 +84,7 @@ export function ProductFormModal({
   initialName?: string;
   initialCode?: ProductCodeInput;
   initialReferenceCost?: number;
+  context?: 'catalog' | 'purchase';
   onClose: () => void;
   onSaved: (product: SavedProductSummary) => void;
 }) {
@@ -367,13 +369,27 @@ export function ProductFormModal({
               <Input {...register('model')} />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700">Precio de venta (PEN) *</label>
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                {context === 'purchase' ? 'Precio de venta (PEN · opcional por ahora)' : 'Precio de venta (PEN) *'}
+              </label>
               <Input type="number" step="0.01" min="0" {...register('sale_price')} />
+              {context === 'purchase' ? (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Puedes dejarlo en 0 y definirlo al recibir la mercadería.
+                </p>
+              ) : null}
               {errors.sale_price ? <p className="mt-1 text-xs text-rose-600">{errors.sale_price.message}</p> : null}
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-slate-700">Costo de referencia (PEN)</label>
+              <label className="mb-1 block text-xs font-medium text-slate-700">
+                {context === 'purchase' ? 'Costo unitario de compra (PEN)' : 'Costo de referencia (PEN)'}
+              </label>
               <Input type="number" step="0.01" min="0" {...register('reference_cost')} />
+              {context === 'purchase' ? (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Se copiará automáticamente a la línea de compra.
+                </p>
+              ) : null}
             </div>
           </div>
 

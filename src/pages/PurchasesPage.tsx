@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CreditCard, FileSpreadsheet, Plus, Search, Send, Trash2, Truck, Upload, X } from 'lucide-react';
+import { CreditCard, Plus, Search, Send, Trash2, Truck, X } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
-import { normalizeCompareText, parsePurchaseCsv } from '@/lib/csv';
 import { createIdempotencyKey, formatLimaDateTime, formatPEN } from '@/lib/format';
 import { useAuth } from '@/contexts/AuthContext';
 import { ProductPicker, type PickedProduct } from '@/components/ProductPicker';
@@ -50,15 +49,6 @@ interface PurchaseLineDraft {
   product: PickedProduct | null;
   quantity_ordered: string;
   unit_cost: string;
-}
-
-interface CsvPreviewItem {
-  rowNumber: number;
-  name: string;
-  quantity: number;
-  unitCost: number;
-  salePrice: string;
-  matchedProduct: PickedProduct | null;
 }
 
 interface PurchaseDetailPayload {
@@ -141,12 +131,6 @@ export function PurchasesPage() {
   const [inlineSupName, setInlineSupName] = useState('');
   const [inlineSupPhone, setInlineSupPhone] = useState('');
 
-  // Importación CSV dentro de Nueva Compra
-  const [csvOpen, setCsvOpen] = useState(false);
-  const [csvPreview, setCsvPreview] = useState<CsvPreviewItem[]>([]);
-  const [csvErrors, setCsvErrors] = useState<string[]>([]);
-  const [csvImporting, setCsvImporting] = useState(false);
-
   // Detalle de compra
   const [detail, setDetail] = useState<PurchaseDetailPayload | null>(null);
   const [payAmount, setPayAmount] = useState('');
@@ -164,7 +148,6 @@ export function PurchasesPage() {
 
   const canRead = hasAnyPermission(['purchases.read', 'purchases.write']);
   const canWrite = hasPermission('purchases.write');
-  const canCreateProduct = hasPermission('products.write');
   const canPaySupplier = hasPermission('supplier_payments.write');
   const canDispatch = hasPermission('shipments.write');
 
@@ -269,110 +252,6 @@ export function PurchasesPage() {
     setInlineSupOpen(false);
     await loadLookups();
     if (newSupId) setPurSupplierId(newSupId as string);
-  };
-
-  const handleCsvFileSelected = async (file: File | null) => {
-    if (!file || !activeBusiness) return;
-    setCsvErrors([]);
-    setCsvPreview([]);
-    const text = await file.text();
-    const parsed = parsePurchaseCsv(text);
-    setCsvErrors(parsed.errors);
-    if (parsed.rows.length === 0) return;
-
-    // Buscar coincidencias existentes por nombre normalizado o SKU
-    const { data: catalogRows } = await supabase
-      .from('products')
-      .select('id, sku, name, sale_price, reference_cost')
-      .eq('business_id', activeBusiness.business_id)
-      .eq('is_active', true)
-      .limit(1000);
-
-    const byName = new Map<string, PickedProduct>();
-    const bySku = new Map<string, PickedProduct>();
-    for (const p of (catalogRows ?? []) as PickedProduct[]) {
-      byName.set(normalizeCompareText(p.name), {
-        ...p,
-        sale_price: Number(p.sale_price),
-        reference_cost: Number(p.reference_cost),
-      });
-      bySku.set(normalizeCompareText(p.sku), {
-        ...p,
-        sale_price: Number(p.sale_price),
-        reference_cost: Number(p.reference_cost),
-      });
-    }
-
-    const preview: CsvPreviewItem[] = parsed.rows.map((r) => {
-      const key = normalizeCompareText(r.name);
-      const matched = byName.get(key) ?? bySku.get(key) ?? null;
-      return {
-        rowNumber: r.rowNumber,
-        name: r.name,
-        quantity: r.quantity,
-        unitCost: r.unitCost,
-        salePrice: r.salePrice !== undefined ? String(r.salePrice) : matched ? String(matched.sale_price) : '0',
-        matchedProduct: matched,
-      };
-    });
-    setCsvPreview(preview);
-  };
-
-  const handleApplyCsvToPurchase = async () => {
-    if (!activeBusiness || !isOnline || csvPreview.length === 0) return;
-    const hasNew = csvPreview.some((item) => !item.matchedProduct);
-    if (hasNew && !canCreateProduct) {
-      setCsvErrors(['Tu rol no tiene permiso products.write para crear automáticamente los productos nuevos del CSV.']);
-      return;
-    }
-
-    setCsvImporting(true);
-    setError(null);
-    try {
-      const nextLines: PurchaseLineDraft[] = [];
-      for (const row of csvPreview) {
-        let picked = row.matchedProduct;
-        if (!picked) {
-          const { data: newProdId, error: saveErr } = await supabase.rpc('save_product', {
-            p_business_id: activeBusiness.business_id,
-            p_name: row.name,
-            p_sale_price: Number(row.salePrice || 0),
-            p_reference_cost: row.unitCost,
-          });
-          if (saveErr) throw new Error(`Fila ${row.rowNumber} (${row.name}): ${saveErr.message}`);
-          const { data: created } = await supabase
-            .from('products')
-            .select('id, sku, name, sale_price, reference_cost')
-            .eq('business_id', activeBusiness.business_id)
-            .eq('id', newProdId)
-            .single();
-          picked = {
-            id: (created?.id ?? newProdId) as string,
-            sku: created?.sku ?? '',
-            name: created?.name ?? row.name,
-            sale_price: Number(created?.sale_price ?? row.salePrice ?? 0),
-            reference_cost: Number(created?.reference_cost ?? row.unitCost),
-          };
-        }
-        nextLines.push({
-          product: picked,
-          quantity_ordered: String(row.quantity),
-          unit_cost: String(row.unitCost),
-        });
-      }
-
-      setPurLines((prev) => {
-        const existingValid = prev.filter((l) => l.product !== null);
-        return [...existingValid, ...nextLines];
-      });
-      setCsvPreview([]);
-      setCsvErrors([]);
-      setCsvOpen(false);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Error importando productos del CSV.');
-    } finally {
-      setCsvImporting(false);
-    }
   };
 
   const handleCreatePurchase = async (e: React.FormEvent) => {
@@ -509,9 +388,6 @@ export function PurchasesPage() {
                 setPurTerms('cash');
                 setPurNotes('');
                 setPurLines([{ product: null, quantity_ordered: '1', unit_cost: '0' }]);
-                setCsvOpen(false);
-                setCsvPreview([]);
-                setCsvErrors([]);
                 setInlineSupOpen(false);
                 setNewPurchaseOpen(true);
               }}
@@ -689,7 +565,7 @@ export function PurchasesPage() {
         </div>
       )}
 
-      {/* Modal Nueva Compra (con proveedor inline, ProductPicker e Importar CSV) */}
+      {/* Modal Nueva Compra (con proveedor inline y ProductPicker) */}
       {newPurchaseOpen ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4" role="dialog" aria-modal="true">
           <form onSubmit={handleCreatePurchase} className="max-h-[92vh] w-full max-w-3xl space-y-4 overflow-y-auto rounded-2xl bg-white p-6 shadow-xl">
@@ -756,135 +632,24 @@ export function PurchasesPage() {
               </div>
             ) : null}
 
-            {/* Barra de líneas + Importar CSV */}
+            {/* Barra de líneas */}
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-xs font-semibold text-slate-800">
                   Líneas de compra (busca, escanea o crea productos nuevos sin salir)
                 </p>
-                <div className="flex gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={!purSupplierId}
-                    title={!purSupplierId ? 'Primero elige un proveedor para habilitar CSV' : 'Importar varios productos por CSV'}
-                    onClick={() => setCsvOpen((v) => !v)}
-                  >
-                    <FileSpreadsheet className="h-3.5 w-3.5" />
-                    Importar CSV
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() =>
-                      setPurLines((prev) => [...prev, { product: null, quantity_ordered: '1', unit_cost: '0' }])
-                    }
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Agregar línea
-                  </Button>
-                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    setPurLines((prev) => [...prev, { product: null, quantity_ordered: '1', unit_cost: '0' }])
+                  }
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Agregar línea
+                </Button>
               </div>
-
-              {!purSupplierId ? (
-                <p className="text-[11px] text-amber-700">
-                  Elige o crea un proveedor primero para habilitar la carga masiva por CSV.
-                </p>
-              ) : null}
-
-              {/* Panel Importar CSV */}
-              {csvOpen && purSupplierId ? (
-                <div className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs text-slate-700">
-                      <p className="font-semibold text-slate-900">Importar productos desde CSV</p>
-                      <p>
-                        La <strong>primera fila se ignora</strong> (cabecera). Mínimo 3 columnas: <code>nombre, unidades, costo</code> (4ta opcional: <code>precio_venta</code>).
-                      </p>
-                    </div>
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50">
-                      <Upload className="h-3.5 w-3.5" />
-                      Elegir archivo .csv
-                      <input
-                        type="file"
-                        accept=".csv,text/csv"
-                        className="hidden"
-                        onChange={(e) => void handleCsvFileSelected(e.target.files?.[0] ?? null)}
-                      />
-                    </label>
-                  </div>
-
-                  {csvErrors.length > 0 ? (
-                    <div className="rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-700">
-                      {csvErrors.map((err, i) => (
-                        <p key={i}>{err}</p>
-                      ))}
-                    </div>
-                  ) : null}
-
-                  {csvPreview.length > 0 ? (
-                    <div className="space-y-2">
-                      <div className="max-h-52 overflow-y-auto rounded-lg border border-slate-200 bg-white">
-                        <table className="w-full text-left text-xs">
-                          <thead className="border-b border-slate-200 bg-slate-50 text-slate-500">
-                            <tr>
-                              <th className="p-2">Producto</th>
-                              <th className="p-2">Estado</th>
-                              <th className="p-2 text-right">Unid.</th>
-                              <th className="p-2 text-right">Costo</th>
-                              <th className="p-2 text-right">Precio venta (si nuevo)</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {csvPreview.map((row, idx) => (
-                              <tr key={`${row.rowNumber}-${idx}`}>
-                                <td className="p-2 font-medium text-slate-900">{row.name}</td>
-                                <td className="p-2">
-                                  {row.matchedProduct ? (
-                                    <Badge variant="success">Existente ({row.matchedProduct.sku})</Badge>
-                                  ) : (
-                                    <Badge variant="info">Se creará nuevo</Badge>
-                                  )}
-                                </td>
-                                <td className="p-2 text-right">{row.quantity}</td>
-                                <td className="p-2 text-right">{formatPEN(row.unitCost)}</td>
-                                <td className="p-2 text-right">
-                                  {row.matchedProduct ? (
-                                    <span className="text-slate-500">{formatPEN(row.matchedProduct.sale_price)}</span>
-                                  ) : (
-                                    <Input
-                                      type="number"
-                                      step="0.01"
-                                      min="0"
-                                      className="ml-auto h-7 w-24 text-right text-xs"
-                                      value={row.salePrice}
-                                      onChange={(e) =>
-                                        setCsvPreview((prev) =>
-                                          prev.map((item, i) => (i === idx ? { ...item, salePrice: e.target.value } : item))
-                                        )
-                                      }
-                                    />
-                                  )}
-                                </td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </div>
-                      <div className="flex justify-end gap-2">
-                        <Button type="button" size="sm" variant="outline" onClick={() => { setCsvPreview([]); setCsvErrors([]); }}>
-                          Limpiar
-                        </Button>
-                        <Button type="button" size="sm" disabled={csvImporting || !isOnline} onClick={() => void handleApplyCsvToPurchase()}>
-                          {csvImporting ? 'Procesando CSV...' : `Añadir ${csvPreview.length} productos a la compra`}
-                        </Button>
-                      </div>
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
 
               {purLines.map((line, idx) => (
                 <div key={idx} className="grid gap-2 rounded-lg border border-slate-200 p-2 sm:grid-cols-12">
@@ -892,11 +657,20 @@ export function PurchasesPage() {
                     <ProductPicker
                       selected={line.product}
                       priceMode="cost"
+                      context="purchase"
+                      initialReferenceCost={Number(line.unit_cost) > 0 ? Number(line.unit_cost) : undefined}
                       onSelect={(prod) =>
                         setPurLines((prev) =>
                           prev.map((row, i) =>
                             i === idx
-                              ? { ...row, product: prod, unit_cost: String(prod.reference_cost ?? row.unit_cost) }
+                              ? {
+                                  ...row,
+                                  product: prod,
+                                  unit_cost:
+                                    prod.reference_cost > 0
+                                      ? String(prod.reference_cost)
+                                      : row.unit_cost,
+                                }
                               : row
                           )
                         )
