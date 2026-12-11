@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
 import { Camera, CheckCircle2, ClipboardCheck, ImagePlus, ScanLine, X } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { createIdempotencyKey, formatLimaDateTime } from '@/lib/format';
@@ -60,10 +61,12 @@ interface EditableReceiptLine {
 
 export function ReceiptsPage() {
   const { activeBusiness, hasAnyPermission, hasPermission, isOnline } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [shipments, setShipments] = useState<ReceivableShipment[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [hasPendingPresales, setHasPendingPresales] = useState(false);
 
   const [activeShipment, setActiveShipment] = useState<ReceivableShipment | null>(null);
   const [openReceiptId, setOpenReceiptId] = useState<string | null>(null);
@@ -99,6 +102,16 @@ export function ReceiptsPage() {
   useEffect(() => {
     void loadQueue();
   }, [loadQueue]);
+
+  useEffect(() => {
+    const targetShipmentId = searchParams.get('shipmentId');
+    if (!targetShipmentId || !shipments.length || activeShipment || !canWrite) return;
+    const match = shipments.find((s) => s.shipment_id === targetShipmentId);
+    if (match) {
+      setSearchParams({}, { replace: true });
+      void openCounting(match);
+    }
+  }, [activeShipment, canWrite, searchParams, setSearchParams, shipments]);
 
   if (!canRead) return <ForbiddenState />;
 
@@ -223,9 +236,20 @@ export function ReceiptsPage() {
       if (rErr) throw rErr;
 
       setActiveShipment(null);
+      let presalesWaiting = false;
+      if (confirm) {
+        const { data: qData } = await supabase.rpc('list_presale_queue', {
+          p_business_id: activeBusiness.business_id,
+        });
+        const receivedProductIds = new Set(lines.filter((l) => Number(l.quantity_accepted || 0) > 0).map((l) => l.product_id));
+        presalesWaiting = ((qData ?? []) as { product_id: string }[]).some((q) => receivedProductIds.has(q.product_id));
+      }
+      setHasPendingPresales(presalesWaiting);
       setFeedback(
         confirm
-          ? 'Recepción cerrada: stock aceptado ingresado y costo promedio ponderado actualizado.'
+          ? presalesWaiting
+            ? 'Recepción cerrada: stock ingresado y existen preventas pendientes esperando asignación FIFO.'
+            : 'Recepción cerrada: stock aceptado ingresado y costo promedio ponderado actualizado.'
           : 'Conteo parcial guardado como borrador.'
       );
       void loadQueue();
@@ -246,8 +270,13 @@ export function ReceiptsPage() {
       </div>
 
       {feedback ? (
-        <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
-          {feedback}
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
+          <span>{feedback}</span>
+          {hasPendingPresales ? (
+            <Link to="/preventas" className="font-semibold underline">
+              Asignar a preventas FIFO ahora →
+            </Link>
+          ) : null}
         </div>
       ) : null}
       {error ? <ErrorState message={error} onRetry={() => void loadQueue()} /> : null}

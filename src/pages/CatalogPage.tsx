@@ -1,26 +1,27 @@
 import { useCallback, useEffect, useState } from 'react';
-import { useForm } from 'react-hook-form';
-import { z } from 'zod';
-import { zodResolver } from '@hookform/resolvers/zod';
+import { Link } from 'react-router-dom';
 import {
-  AlertTriangle,
   Archive,
   Barcode,
   FolderPlus,
-  ImagePlus,
   Package,
   Plus,
   RotateCcw,
   ScanLine,
   Search,
-  Trash2,
   X,
 } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { formatPEN } from '@/lib/format';
-import { createSignedFileUrl, uploadPrivateBusinessFile } from '@/lib/image';
+import { createSignedFileUrl } from '@/lib/image';
 import { useAuth } from '@/contexts/AuthContext';
 import { BarcodeScannerModal } from '@/components/BarcodeScannerModal';
+import {
+  ProductFormModal,
+  type EditableProductData,
+  type ProductCodeInput,
+  type SavedProductSummary,
+} from '@/components/ProductFormModal';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/Card';
@@ -34,18 +35,8 @@ interface CategoryRow {
   is_active: boolean;
 }
 
-interface ProductListRow {
-  id: string;
-  sku: string;
-  name: string;
-  description: string | null;
-  brand: string | null;
-  model: string | null;
-  category_id: string | null;
+interface ProductListRow extends EditableProductData {
   category_name: string | null;
-  unit_name: string;
-  sale_price: number;
-  reference_cost: number;
   is_active: boolean;
   physical_qty: number;
   reserved_qty: number;
@@ -54,22 +45,6 @@ interface ProductListRow {
   keywords: string[];
   codes_count: number;
   total_count: number;
-}
-
-interface ProductCodeInput {
-  code_type: 'qr' | 'ean' | 'upc' | 'barcode' | 'other';
-  code_value: string;
-}
-
-interface DuplicateSuggestion {
-  product_id: string;
-  sku: string;
-  name: string;
-  brand: string | null;
-  model: string | null;
-  sale_price: number;
-  is_active: boolean;
-  score: number;
 }
 
 interface ScanLookupResult {
@@ -89,21 +64,6 @@ interface ScanLookupResult {
   primary_image_path: string | null;
 }
 
-const productFormSchema = z.object({
-  name: z.string().trim().min(2, 'Nombre obligatorio (mín. 2 caracteres)'),
-  sku: z.string().trim().optional(),
-  category_id: z.string().optional(),
-  brand: z.string().trim().optional(),
-  model: z.string().trim().optional(),
-  unit_name: z.string().trim().min(1, 'Unidad obligatoria'),
-  sale_price: z.coerce.number().min(0, 'Precio no puede ser negativo'),
-  reference_cost: z.coerce.number().min(0, 'Costo de referencia no puede ser negativo'),
-  description: z.string().trim().optional(),
-  keywordsText: z.string().optional(),
-});
-
-type ProductFormValues = z.infer<typeof productFormSchema>;
-
 const PAGE_SIZE = 15;
 
 export function CatalogPage() {
@@ -121,6 +81,7 @@ export function CatalogPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [justCreated, setJustCreated] = useState<SavedProductSummary | null>(null);
 
   // Modales
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -133,12 +94,7 @@ export function CatalogPage() {
 
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<ProductListRow | null>(null);
-  const [codes, setCodes] = useState<ProductCodeInput[]>([]);
-  const [newCodeType, setNewCodeType] = useState<ProductCodeInput['code_type']>('barcode');
-  const [newCodeValue, setNewCodeValue] = useState('');
-  const [imageFile, setImageFile] = useState<File | null>(null);
-  const [duplicates, setDuplicates] = useState<DuplicateSuggestion[]>([]);
-  const [saving, setSaving] = useState(false);
+  const [initialCode, setInitialCode] = useState<ProductCodeInput | undefined>(undefined);
 
   const [catModalOpen, setCatModalOpen] = useState(false);
   const [newCatName, setNewCatName] = useState('');
@@ -187,7 +143,6 @@ export function CatalogPage() {
       setProducts(rows);
       setTotalCount(rows[0]?.total_count ? Number(rows[0].total_count) : 0);
 
-      // Firmar miniaturas en lote
       const paths = rows
         .map((r) => r.primary_image_path)
         .filter((p): p is string => Boolean(p));
@@ -218,172 +173,18 @@ export function CatalogPage() {
     void loadProducts();
   }, [loadProducts]);
 
-  const {
-    register,
-    handleSubmit,
-    reset,
-    watch,
-    formState: { errors },
-  } = useForm<ProductFormValues>({
-    resolver: zodResolver(productFormSchema),
-    defaultValues: {
-      name: '',
-      sku: '',
-      category_id: '',
-      brand: '',
-      model: '',
-      unit_name: 'unidad',
-      sale_price: 0,
-      reference_cost: 0,
-      description: '',
-      keywordsText: '',
-    },
-  });
-
-  const watchedName = watch('name');
-  const watchedBrand = watch('brand');
-  const watchedModel = watch('model');
-  const watchedKeywords = watch('keywordsText');
-
-  // Sugerir posibles duplicados al crear producto
-  useEffect(() => {
-    if (!editorOpen || editingProduct || !activeBusiness || !watchedName || watchedName.trim().length < 2) {
-      setDuplicates([]);
-      return;
-    }
-    const timer = setTimeout(async () => {
-      const kws = (watchedKeywords ?? '')
-        .split(',')
-        .map((k) => k.trim())
-        .filter(Boolean);
-      const { data } = await supabase.rpc('suggest_duplicate_products', {
-        p_business_id: activeBusiness.business_id,
-        p_name: watchedName.trim(),
-        p_brand: watchedBrand?.trim() || null,
-        p_model: watchedModel?.trim() || null,
-        p_keywords: kws,
-      });
-      setDuplicates((data ?? []) as DuplicateSuggestion[]);
-    }, 350);
-    return () => clearTimeout(timer);
-  }, [activeBusiness, editingProduct, editorOpen, watchedBrand, watchedKeywords, watchedModel, watchedName]);
-
   if (!canRead) return <ForbiddenState />;
 
-  const openCreateModal = (initialCode?: ProductCodeInput) => {
+  const openCreateModal = (code?: ProductCodeInput) => {
     setEditingProduct(null);
-    reset({
-      name: '',
-      sku: '',
-      category_id: categories.find((c) => c.is_active)?.id ?? '',
-      brand: '',
-      model: '',
-      unit_name: 'unidad',
-      sale_price: 0,
-      reference_cost: 0,
-      description: '',
-      keywordsText: '',
-    });
-    setCodes(initialCode ? [initialCode] : []);
-    setNewCodeValue('');
-    setImageFile(null);
-    setDuplicates([]);
+    setInitialCode(code);
     setEditorOpen(true);
   };
 
-  const openEditModal = async (prod: ProductListRow) => {
-    if (!activeBusiness) return;
+  const openEditModal = (prod: ProductListRow) => {
     setEditingProduct(prod);
-    reset({
-      name: prod.name,
-      sku: prod.sku,
-      category_id: prod.category_id ?? '',
-      brand: prod.brand ?? '',
-      model: prod.model ?? '',
-      unit_name: prod.unit_name,
-      sale_price: Number(prod.sale_price),
-      reference_cost: Number(prod.reference_cost),
-      description: prod.description ?? '',
-      keywordsText: (prod.keywords ?? []).join(', '),
-    });
-    const { data: codeRows } = await supabase
-      .from('product_codes')
-      .select('code_type, code_value')
-      .eq('business_id', activeBusiness.business_id)
-      .eq('product_id', prod.id);
-    setCodes((codeRows ?? []) as ProductCodeInput[]);
-    setNewCodeValue('');
-    setImageFile(null);
-    setDuplicates([]);
+    setInitialCode(undefined);
     setEditorOpen(true);
-  };
-
-  const handleAddCodeToForm = () => {
-    const clean = newCodeValue.trim();
-    if (!clean) return;
-    if (codes.some((c) => c.code_value.toLowerCase() === clean.toLowerCase())) return;
-    setCodes((prev) => [...prev, { code_type: newCodeType, code_value: clean }]);
-    setNewCodeValue('');
-  };
-
-  const onSaveProduct = async (values: ProductFormValues) => {
-    if (!activeBusiness || !isOnline || !canWrite) return;
-    setSaving(true);
-    setError(null);
-    setFeedback(null);
-    try {
-      const keywords = (values.keywordsText ?? '')
-        .split(',')
-        .map((k) => k.trim())
-        .filter(Boolean);
-
-      const { data: prodId, error: saveErr } = await supabase.rpc('save_product', {
-        p_business_id: activeBusiness.business_id,
-        p_product_id: editingProduct?.id ?? null,
-        p_name: values.name,
-        p_description: values.description || null,
-        p_brand: values.brand || null,
-        p_model: values.model || null,
-        p_category_id: values.category_id || null,
-        p_unit_name: values.unit_name,
-        p_sale_price: values.sale_price,
-        p_reference_cost: values.reference_cost,
-        p_sku: values.sku || null,
-        p_keywords: keywords,
-        p_codes: codes,
-      });
-      if (saveErr) throw saveErr;
-
-      if (imageFile && prodId) {
-        const storagePath = await uploadPrivateBusinessFile({
-          businessId: activeBusiness.business_id,
-          folder: 'products',
-          entityId: prodId as string,
-          file: imageFile,
-        });
-        await supabase
-          .from('product_images')
-          .update({ is_primary: false })
-          .eq('business_id', activeBusiness.business_id)
-          .eq('product_id', prodId);
-        const { error: imgErr } = await supabase.from('product_images').insert({
-          business_id: activeBusiness.business_id,
-          product_id: prodId,
-          storage_path: storagePath,
-          alt_text: values.name,
-          is_primary: true,
-        });
-        if (imgErr) throw imgErr;
-      }
-
-      setEditorOpen(false);
-      setFeedback(editingProduct ? 'Producto actualizado correctamente.' : 'Producto creado en catálogo.');
-      void loadProducts();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'No se pudo guardar el producto.');
-    } finally {
-      setSaving(false);
-    }
   };
 
   const handleToggleArchive = async (prod: ProductListRow) => {
@@ -489,13 +290,22 @@ export function CatalogPage() {
       </div>
 
       {feedback ? (
-        <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
-          {feedback}
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
+          <span>{feedback}</span>
+          {justCreated ? (
+            <div className="flex gap-2">
+              <Link to="/compras" className="font-semibold underline">
+                Ir a Compras →
+              </Link>
+              <Link to="/inventario" className="font-semibold underline">
+                Ajustar stock →
+              </Link>
+            </div>
+          ) : null}
         </div>
       ) : null}
       {error ? <ErrorState message={error} onRetry={() => void loadProducts()} /> : null}
 
-      {/* Filtros y búsqueda servidor-side */}
       <Card>
         <CardContent className="flex flex-col gap-3 pt-4 md:flex-row md:items-center">
           <div className="relative flex-1">
@@ -639,7 +449,7 @@ export function CatalogPage() {
                       <td className="py-2.5 text-right">
                         {canWrite ? (
                           <div className="inline-flex gap-1">
-                            <Button size="sm" variant="ghost" onClick={() => void openEditModal(p)}>
+                            <Button size="sm" variant="ghost" onClick={() => openEditModal(p)}>
                               Editar
                             </Button>
                             <Button
@@ -663,14 +473,12 @@ export function CatalogPage() {
         </Card>
       )}
 
-      {/* Modal Escáner ZXing */}
       <BarcodeScannerModal
         open={scannerOpen}
         onClose={() => setScannerOpen(false)}
         onDetected={(code) => void handleScanDetected(code)}
       />
 
-      {/* Modal Resultado de Escaneo */}
       {scanResult ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4" role="dialog" aria-modal="true">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
@@ -716,9 +524,7 @@ export function CatalogPage() {
                   </div>
                 </div>
                 <div className="flex justify-end gap-2 pt-2">
-                  <Button variant="outline" onClick={() => setScanResult(null)}>
-                    Cerrar
-                  </Button>
+                  <Button variant="outline" onClick={() => setScanResult(null)}>Cerrar</Button>
                 </div>
               </div>
             ) : (
@@ -773,176 +579,23 @@ export function CatalogPage() {
         </div>
       ) : null}
 
-      {/* Modal Crear / Editar Producto */}
-      {editorOpen ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4" role="dialog" aria-modal="true">
-          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-xl">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h2 className="text-lg font-semibold text-slate-900">
-                {editingProduct ? `Editar ${editingProduct.sku}` : 'Nuevo producto'}
-              </h2>
-              <button type="button" onClick={() => setEditorOpen(false)} className="rounded p-1 text-slate-500 hover:bg-slate-100">
-                <X className="h-5 w-5" />
-              </button>
-            </div>
+      <ProductFormModal
+        open={editorOpen}
+        editingProduct={editingProduct}
+        initialCode={initialCode}
+        onClose={() => setEditorOpen(false)}
+        onSaved={(saved) => {
+          setEditorOpen(false);
+          setJustCreated(editingProduct ? null : saved);
+          setFeedback(
+            editingProduct
+              ? `Producto ${saved.sku} actualizado.`
+              : `Producto ${saved.sku} (${saved.name}) creado en catálogo.`
+          );
+          void loadProducts();
+        }}
+      />
 
-            {duplicates.length > 0 ? (
-              <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-                <p className="flex items-center gap-1.5 font-semibold">
-                  <AlertTriangle className="h-4 w-4" />
-                  Posibles duplicados encontrados en el catálogo:
-                </p>
-                <ul className="mt-1.5 space-y-1">
-                  {duplicates.map((d) => (
-                    <li key={d.product_id}>
-                      <span className="font-mono">{d.sku}</span> · {d.name} ({formatPEN(d.sale_price)})
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            ) : null}
-
-            <form onSubmit={handleSubmit(onSaveProduct)} className="mt-4 space-y-4">
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">Nombre *</label>
-                  <Input {...register('name')} placeholder="Ej. Audífonos Bluetooth Pro" />
-                  {errors.name ? <p className="mt-1 text-xs text-rose-600">{errors.name.message}</p> : null}
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">
-                    SKU {editingProduct ? '(bloqueado)' : '(opcional, autogenerado si vacío)'}
-                  </label>
-                  <Input {...register('sku')} disabled={Boolean(editingProduct)} placeholder="SKU-00001" />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">Categoría</label>
-                  <select
-                    {...register('category_id')}
-                    className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm"
-                  >
-                    <option value="">Sin categoría</option>
-                    {categories.filter((c) => c.is_active).map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">Unidad</label>
-                  <Input {...register('unit_name')} placeholder="unidad" />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">Marca</label>
-                  <Input {...register('brand')} />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">Modelo</label>
-                  <Input {...register('model')} />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">Precio de venta (PEN) *</label>
-                  <Input type="number" step="0.01" min="0" {...register('sale_price')} />
-                  {errors.sale_price ? <p className="mt-1 text-xs text-rose-600">{errors.sale_price.message}</p> : null}
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-slate-700">Costo de referencia (PEN)</label>
-                  <Input type="number" step="0.01" min="0" {...register('reference_cost')} />
-                </div>
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700">
-                  Palabras clave (separadas por coma)
-                </label>
-                <Input {...register('keywordsText')} placeholder="juguete, niños, regalo, usb" />
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-medium text-slate-700">Descripción</label>
-                <textarea
-                  {...register('description')}
-                  rows={2}
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-                />
-              </div>
-
-              {/* Códigos externos */}
-              <div className="space-y-2 rounded-xl border border-slate-200 p-3">
-                <p className="text-xs font-semibold text-slate-800">Códigos de barras / QR externos</p>
-                <div className="flex flex-wrap gap-2">
-                  <select
-                    value={newCodeType}
-                    onChange={(e) => setNewCodeType(e.target.value as ProductCodeInput['code_type'])}
-                    className="h-9 rounded-lg border border-slate-300 bg-white px-2 text-xs"
-                  >
-                    <option value="barcode">Código barras</option>
-                    <option value="ean">EAN</option>
-                    <option value="upc">UPC</option>
-                    <option value="qr">QR</option>
-                    <option value="other">Otro</option>
-                  </select>
-                  <Input
-                    className="h-9 flex-1"
-                    placeholder="Escanea o escribe el código"
-                    value={newCodeValue}
-                    onChange={(e) => setNewCodeValue(e.target.value)}
-                  />
-                  <Button type="button" size="sm" variant="outline" onClick={handleAddCodeToForm}>
-                    Agregar código
-                  </Button>
-                </div>
-                {codes.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {codes.map((c, idx) => (
-                      <span
-                        key={`${c.code_type}-${c.code_value}-${idx}`}
-                        className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs"
-                      >
-                        <span className="uppercase text-slate-500">{c.code_type}:</span>
-                        <span className="font-mono font-medium">{c.code_value}</span>
-                        <button
-                          type="button"
-                          onClick={() => setCodes((prev) => prev.filter((_, i) => i !== idx))}
-                          className="text-slate-400 hover:text-rose-600"
-                        >
-                          <Trash2 className="h-3 w-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-
-              {/* Imagen privada comprimida WebP */}
-              <div className="space-y-1.5">
-                <label className="flex items-center gap-1.5 text-xs font-medium text-slate-700">
-                  <ImagePlus className="h-4 w-4" />
-                  Imagen principal (comprimida automáticamente a WebP en Storage privado)
-                </label>
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  onChange={(e) => setImageFile(e.target.files?.[0] ?? null)}
-                  className="block w-full text-xs text-slate-600 file:mr-3 file:rounded-lg file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-medium"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 border-t border-slate-100 pt-4">
-                <Button type="button" variant="outline" onClick={() => setEditorOpen(false)}>
-                  Cancelar
-                </Button>
-                <Button type="submit" disabled={saving || !isOnline}>
-                  {saving ? 'Guardando...' : 'Guardar producto'}
-                </Button>
-              </div>
-            </form>
-          </div>
-        </div>
-      ) : null}
-
-      {/* Modal Categorías */}
       {catModalOpen ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-4" role="dialog" aria-modal="true">
           <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-5 shadow-xl">
@@ -963,16 +616,8 @@ export function CatalogPage() {
               ))}
             </div>
             <div className="mt-4 space-y-2 border-t border-slate-100 pt-3">
-              <Input
-                placeholder="Nueva categoría"
-                value={newCatName}
-                onChange={(e) => setNewCatName(e.target.value)}
-              />
-              <Input
-                placeholder="Descripción (opcional)"
-                value={newCatDesc}
-                onChange={(e) => setNewCatDesc(e.target.value)}
-              />
+              <Input placeholder="Nueva categoría" value={newCatName} onChange={(e) => setNewCatName(e.target.value)} />
+              <Input placeholder="Descripción (opcional)" value={newCatDesc} onChange={(e) => setNewCatDesc(e.target.value)} />
               <Button className="w-full" disabled={!isOnline || !newCatName.trim()} onClick={() => void handleCreateCategory()}>
                 Crear categoría
               </Button>

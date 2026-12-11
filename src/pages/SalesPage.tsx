@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Banknote, RotateCcw, Search, X } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { createIdempotencyKey, formatLimaDateTime, formatPEN } from '@/lib/format';
@@ -99,7 +100,10 @@ const PAGE_SIZE = 15;
 
 export function SalesPage() {
   const { activeBusiness, hasAnyPermission, hasPermission, isOnline } = useAuth();
-  const [tab, setTab] = useState<'sales' | 'cancellations'>('sales');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [tab, setTab] = useState<'sales' | 'cancellations'>(() =>
+    searchParams.get('tab') === 'cancellations' ? 'cancellations' : 'sales'
+  );
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [page, setPage] = useState(0);
@@ -191,6 +195,18 @@ export function SalesPage() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const t = searchParams.get('tab');
+    if (t === 'cancellations') {
+      setTab('cancellations');
+    }
+    const targetSaleId = searchParams.get('saleId');
+    if (targetSaleId && activeBusiness && canRead && !detail) {
+      setSearchParams({}, { replace: true });
+      void openSaleDetail(targetSaleId);
+    }
+  }, [activeBusiness, canRead, detail, searchParams, setSearchParams]);
 
   if (!canRead) return <ForbiddenState />;
 

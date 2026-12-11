@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { CalendarClock, CheckCircle2, Clock, CreditCard, Plus, Search, Trash2, X, XCircle } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { createIdempotencyKey, formatLimaDateTime, formatPEN } from '@/lib/format';
 import { useAuth } from '@/contexts/AuthContext';
+import { ProductPicker, type PickedProduct } from '@/components/ProductPicker';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/Card';
@@ -105,13 +107,6 @@ interface DeliveryPointOption {
   address: string;
 }
 
-interface ProductOption {
-  id: string;
-  sku: string;
-  name: string;
-  sale_price: number;
-}
-
 interface CashAccountOption {
   id: string;
   name: string;
@@ -138,7 +133,6 @@ export function OrdersPage() {
   const [customers, setCustomers] = useState<CustomerOption[]>([]);
   const [customerAddresses, setCustomerAddresses] = useState<AddressOption[]>([]);
   const [deliveryPoints, setDeliveryPoints] = useState<DeliveryPointOption[]>([]);
-  const [products, setProducts] = useState<ProductOption[]>([]);
   const [cashAccounts, setCashAccounts] = useState<CashAccountOption[]>([]);
 
   // Modal nuevo pedido
@@ -157,8 +151,18 @@ export function OrdersPage() {
   const [delFee, setDelFee] = useState('0');
   const [reqDeliveryAt, setReqDeliveryAt] = useState('');
   const [orderNotes, setOrderNotes] = useState('');
-  const [lines, setLines] = useState<{ product_id: string; quantity: string; unit_price: string }[]>([]);
+  const [lines, setLines] = useState<{ product: PickedProduct | null; quantity: string; unit_price: string }[]>([]);
   const [creating, setCreating] = useState(false);
+
+  // Cliente y dirección inline
+  const [inlineCustOpen, setInlineCustOpen] = useState(false);
+  const [inlineCustName, setInlineCustName] = useState('');
+  const [inlineCustPhone, setInlineCustPhone] = useState('');
+  const [saveAddressToCustomer, setSaveAddressToCustomer] = useState(true);
+
+  // Continuidad directa tras entregar o cancelar
+  const [lastCreatedSaleId, setLastCreatedSaleId] = useState<string | null>(null);
+  const [lastCancelledRefundDue, setLastCancelledRefundDue] = useState<number>(0);
 
   // Detalle de pedido
   const [detail, setDetail] = useState<OrderDetailPayload | null>(null);
@@ -176,10 +180,12 @@ export function OrdersPage() {
 
   const canRead = hasAnyPermission(['orders.read', 'sales.read']);
   const canCreate = hasPermission('orders.create');
+  const canWriteCustomer = hasPermission('customers.write');
   const canRecordPayment = hasPermission('orders.payment.record');
   const canPrepare = hasPermission('orders.prepare');
   const canDeliver = hasPermission('orders.deliver');
   const canRescheduleCancel = hasPermission('orders.reschedule_cancel');
+  const canRefund = hasPermission('refunds.authorize');
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -192,17 +198,15 @@ export function OrdersPage() {
   const loadLookups = useCallback(async () => {
     if (!activeBusiness || !canRead) return;
     const bizId = activeBusiness.business_id;
-    const [cRes, dpRes, pRes, caRes] = await Promise.all([
+    const [cRes, dpRes, caRes] = await Promise.all([
       supabase.from('customers').select('id, full_name, phone').eq('business_id', bizId).eq('is_active', true).order('full_name').limit(100),
       supabase.from('delivery_points').select('id, name, address').eq('business_id', bizId).eq('is_active', true).order('name'),
-      supabase.from('products').select('id, sku, name, sale_price').eq('business_id', bizId).eq('is_active', true).order('name').limit(100),
       canRecordPayment
         ? supabase.from('cash_accounts').select('id, name, account_type').eq('business_id', bizId).eq('is_active', true).order('name')
         : Promise.resolve({ data: [], error: null }),
     ]);
     setCustomers((cRes.data ?? []) as CustomerOption[]);
     setDeliveryPoints((dpRes.data ?? []) as DeliveryPointOption[]);
-    setProducts((pRes.data ?? []) as ProductOption[]);
     setCashAccounts((caRes.data ?? []) as CashAccountOption[]);
   }, [activeBusiness, canRead, canRecordPayment]);
 
@@ -284,6 +288,25 @@ export function OrdersPage() {
     setCancelOpen(false);
   };
 
+  const handleInlineCreateCustomer = async () => {
+    if (!activeBusiness || !isOnline || !canWriteCustomer || !inlineCustName.trim() || !inlineCustPhone.trim()) return;
+    setError(null);
+    const { data: newCustId, error: cErr } = await supabase.rpc('upsert_customer', {
+      p_business_id: activeBusiness.business_id,
+      p_full_name: inlineCustName.trim(),
+      p_phone: inlineCustPhone.trim(),
+    });
+    if (cErr) {
+      setError(cErr.message);
+      return;
+    }
+    setInlineCustName('');
+    setInlineCustPhone('');
+    setInlineCustOpen(false);
+    await loadLookups();
+    if (newCustId) setSelectedCustomerId(newCustId as string);
+  };
+
   const handleCreateOrder = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeBusiness || !isOnline || !canCreate) return;
@@ -292,14 +315,35 @@ export function OrdersPage() {
     setFeedback(null);
     try {
       const validLines = lines
-        .filter((l) => l.product_id && Number(l.quantity) > 0)
+        .filter((l) => l.product && Number(l.quantity) > 0)
         .map((l) => ({
-          product_id: l.product_id,
+          product_id: l.product!.id,
           quantity: Number(l.quantity),
           unit_price: Number(l.unit_price || 0),
           sourcing_type: sourcingMode,
         }));
       if (validLines.length === 0) throw new Error('Agrega al menos un producto al pedido.');
+
+      let finalAddressId = fulfillmentType === 'delivery' && customerMode === 'existing' ? (selectedAddressId || null) : null;
+      if (
+        fulfillmentType === 'delivery' &&
+        customerMode === 'existing' &&
+        selectedCustomerId &&
+        !selectedAddressId &&
+        delAddress.trim() &&
+        saveAddressToCustomer &&
+        canWriteCustomer
+      ) {
+        const { data: newAddrId } = await supabase.rpc('upsert_customer_address', {
+          p_business_id: activeBusiness.business_id,
+          p_customer_id: selectedCustomerId,
+          p_label: 'Entrega',
+          p_address: delAddress.trim(),
+          p_reference: delRef.trim() || null,
+          p_is_default: customerAddresses.length === 0,
+        });
+        if (newAddrId) finalAddressId = newAddrId as string;
+      }
 
       const { data: orderId, error: cErr } = await supabase.rpc('create_order', {
         p_business_id: activeBusiness.business_id,
@@ -309,7 +353,7 @@ export function OrdersPage() {
         p_customer_name: customerMode === 'occasional' ? occName.trim() : '',
         p_customer_phone: customerMode === 'occasional' ? occPhone.trim() : '',
         p_delivery_point_id: fulfillmentType === 'pickup' ? (selectedPointId || null) : null,
-        p_customer_address_id: fulfillmentType === 'delivery' && customerMode === 'existing' ? (selectedAddressId || null) : null,
+        p_customer_address_id: finalAddressId,
         p_delivery_address: fulfillmentType === 'delivery' ? (delAddress.trim() || null) : null,
         p_delivery_reference: fulfillmentType === 'delivery' ? (delRef.trim() || null) : null,
         p_delivery_instructions: delInst.trim() || null,
@@ -382,7 +426,7 @@ export function OrdersPage() {
       return;
     }
     setError(null);
-    const { error: dErr } = await supabase.rpc('deliver_order', {
+    const { data: saleId, error: dErr } = await supabase.rpc('deliver_order', {
       p_business_id: activeBusiness.business_id,
       p_order_id: detail.order.id,
       p_idempotency_key: createIdempotencyKey('deliv'),
@@ -391,6 +435,8 @@ export function OrdersPage() {
       setError(dErr.message);
       return;
     }
+    setLastCreatedSaleId((saleId as string) ?? null);
+    setLastCancelledRefundDue(0);
     setFeedback('Entrega confirmada: venta generada e inventario descontado en una transacción.');
     await openDetail(detail.order.id);
     void loadOrders();
@@ -434,6 +480,8 @@ export function OrdersPage() {
       return;
     }
     const res = data as { paid_to_resolve: number };
+    setLastCreatedSaleId(null);
+    setLastCancelledRefundDue(Number(res.paid_to_resolve ?? 0));
     setFeedback(
       `Pedido cancelado y reservas liberadas. Saldo pagado por resolver/reembolsar: ${formatPEN(res.paid_to_resolve)}.`
     );
@@ -495,13 +543,8 @@ export function OrdersPage() {
                 setDelFee('0');
                 setReqDeliveryAt('');
                 setOrderNotes('');
-                setLines([
-                  {
-                    product_id: products[0]?.id ?? '',
-                    quantity: '1',
-                    unit_price: String(products[0]?.sale_price ?? 0),
-                  },
-                ]);
+                setLines([{ product: null, quantity: '1', unit_price: '0' }]);
+                setInlineCustOpen(false);
                 setNewOpen(true);
               }}
             >
@@ -513,8 +556,20 @@ export function OrdersPage() {
       </div>
 
       {feedback ? (
-        <div role="status" className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
-          {feedback}
+        <div role="status" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-800">
+          <span>{feedback}</span>
+          <div className="flex gap-3">
+            {lastCreatedSaleId ? (
+              <Link to={`/ventas?saleId=${lastCreatedSaleId}`} className="font-semibold underline">
+                Ver venta generada →
+              </Link>
+            ) : null}
+            {lastCancelledRefundDue > 0 && canRefund ? (
+              <Link to="/ventas?tab=cancellations" className="font-semibold underline">
+                Registrar reembolso ahora →
+              </Link>
+            ) : null}
+          </div>
         </div>
       ) : null}
       {error ? <ErrorState message={error} onRetry={() => void loadOrders()} /> : null}
@@ -697,24 +752,59 @@ export function OrdersPage() {
 
             {/* Cliente existente u ocasional */}
             <div className="space-y-2 rounded-xl border border-slate-200 p-3">
-              <div className="flex gap-3 text-xs font-medium">
-                <label className="flex items-center gap-1.5">
-                  <input
-                    type="radio"
-                    checked={customerMode === 'existing'}
-                    onChange={() => setCustomerMode('existing')}
-                  />
-                  Cliente registrado
-                </label>
-                <label className="flex items-center gap-1.5">
-                  <input
-                    type="radio"
-                    checked={customerMode === 'occasional'}
-                    onChange={() => setCustomerMode('occasional')}
-                  />
-                  Cliente ocasional
-                </label>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium">
+                <div className="flex gap-3">
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="radio"
+                      checked={customerMode === 'existing'}
+                      onChange={() => setCustomerMode('existing')}
+                    />
+                    Cliente registrado
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <input
+                      type="radio"
+                      checked={customerMode === 'occasional'}
+                      onChange={() => setCustomerMode('occasional')}
+                    />
+                    Cliente ocasional
+                  </label>
+                </div>
+                {customerMode === 'existing' && canWriteCustomer ? (
+                  <button
+                    type="button"
+                    onClick={() => setInlineCustOpen((v) => !v)}
+                    className="font-semibold text-slate-900 underline"
+                  >
+                    {inlineCustOpen ? 'Cancelar' : '+ Nuevo cliente'}
+                  </button>
+                ) : null}
               </div>
+              {inlineCustOpen && customerMode === 'existing' ? (
+                <div className="grid gap-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 sm:grid-cols-3">
+                  <Input
+                    className="h-9"
+                    placeholder="Nombre cliente *"
+                    value={inlineCustName}
+                    onChange={(e) => setInlineCustName(e.target.value)}
+                  />
+                  <Input
+                    className="h-9"
+                    placeholder="Teléfono *"
+                    value={inlineCustPhone}
+                    onChange={(e) => setInlineCustPhone(e.target.value)}
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    disabled={!isOnline || !inlineCustName.trim() || !inlineCustPhone.trim()}
+                    onClick={() => void handleInlineCreateCustomer()}
+                  >
+                    Guardar y usar
+                  </Button>
+                </div>
+              ) : null}
               {customerMode === 'existing' ? (
                 <select
                   value={selectedCustomerId}
@@ -783,6 +873,16 @@ export function OrdersPage() {
                   <Input placeholder="Referencia" value={delRef} onChange={(e) => setDelRef(e.target.value)} />
                   <Input placeholder="Instrucciones de entrega" value={delInst} onChange={(e) => setDelInst(e.target.value)} />
                 </div>
+                {customerMode === 'existing' && selectedCustomerId && !selectedAddressId && delAddress.trim() && canWriteCustomer ? (
+                  <label className="flex items-center gap-2 text-xs text-slate-700">
+                    <input
+                      type="checkbox"
+                      checked={saveAddressToCustomer}
+                      onChange={(e) => setSaveAddressToCustomer(e.target.checked)}
+                    />
+                    Guardar esta dirección también en la ficha del cliente
+                  </label>
+                ) : null}
               </div>
             )}
 
@@ -795,10 +895,7 @@ export function OrdersPage() {
                   size="sm"
                   variant="outline"
                   onClick={() =>
-                    setLines((prev) => [
-                      ...prev,
-                      { product_id: products[0]?.id ?? '', quantity: '1', unit_price: String(products[0]?.sale_price ?? 0) },
-                    ])
+                    setLines((prev) => [...prev, { product: null, quantity: '1', unit_price: '0' }])
                   }
                 >
                   <Plus className="h-3.5 w-3.5" />
@@ -807,23 +904,19 @@ export function OrdersPage() {
               </div>
               {lines.map((line, idx) => (
                 <div key={idx} className="grid gap-2 rounded-lg border border-slate-200 p-2 sm:grid-cols-12">
-                  <select
-                    value={line.product_id}
-                    onChange={(e) => {
-                      const pid = e.target.value;
-                      const prod = products.find((p) => p.id === pid);
-                      setLines((prev) =>
-                        prev.map((row, i) =>
-                          i === idx ? { ...row, product_id: pid, unit_price: String(prod?.sale_price ?? row.unit_price) } : row
+                  <div className="sm:col-span-6">
+                    <ProductPicker
+                      selected={line.product}
+                      priceMode="sale"
+                      onSelect={(prod) =>
+                        setLines((prev) =>
+                          prev.map((row, i) =>
+                            i === idx ? { ...row, product: prod, unit_price: String(prod.sale_price ?? row.unit_price) } : row
+                          )
                         )
-                      );
-                    }}
-                    className="h-9 rounded border border-slate-300 bg-white px-2 text-xs sm:col-span-6"
-                  >
-                    {products.map((p) => (
-                      <option key={p.id} value={p.id}>{p.sku} · {p.name}</option>
-                    ))}
-                  </select>
+                      }
+                    />
+                  </div>
                   <Input
                     type="number"
                     step="0.001"
