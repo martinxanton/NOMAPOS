@@ -14,6 +14,7 @@ export interface PickedProduct {
   name: string;
   sale_price: number;
   reference_cost: number;
+  min_sale_price?: number;
   available_qty?: number;
 }
 
@@ -55,13 +56,14 @@ export function ProductPicker({
         p_offset: 0,
       });
       setResults(
-        ((data ?? []) as { id: string; sku: string; name: string; sale_price: number; reference_cost: number; available_qty: number }[]).map(
+        ((data ?? []) as { id: string; sku: string; name: string; sale_price: number; reference_cost: number; min_sale_price?: number; available_qty: number }[]).map(
           (r) => ({
             id: r.id,
             sku: r.sku,
             name: r.name,
             sale_price: Number(r.sale_price),
             reference_cost: Number(r.reference_cost),
+            min_sale_price: r.min_sale_price !== undefined ? Number(r.min_sale_price) : Number(r.reference_cost),
             available_qty: Number(r.available_qty),
           })
         )
@@ -88,6 +90,7 @@ export function ProductPicker({
         name: hit.name,
         sale_price: Number(hit.sale_price),
         reference_cost: Number(hit.reference_cost),
+        min_sale_price: Number(hit.reference_cost),
         available_qty: Number(hit.available_qty),
       });
       setOpenDropdown(false);
@@ -109,6 +112,7 @@ export function ProductPicker({
       name: prod.name,
       sale_price: Number(prod.sale_price),
       reference_cost: Number(prod.reference_cost),
+      min_sale_price: Number(prod.reference_cost),
       available_qty: 0,
     });
   };

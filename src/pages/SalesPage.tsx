@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { Banknote, RotateCcw, Search, X } from 'lucide-react';
+import { Banknote, Plus, RotateCcw, Search, ShoppingCart, X } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { createIdempotencyKey, formatLimaDateTime, formatPEN } from '@/lib/format';
 import { useAuth } from '@/contexts/AuthContext';
+import { QuickSaleModal } from '@/components/QuickSaleModal';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/Card';
@@ -130,12 +131,18 @@ export function SalesPage() {
   const [refCode, setRefCode] = useState('');
   const [refReason, setRefReason] = useState('');
 
-  // Reembolso de cancelación
+  // Reembolso de cancelación y Venta rápida
   const [cancelTarget, setCancelTarget] = useState<PendingRefundOrderRow | null>(null);
+  const [quickSaleOpen, setQuickSaleOpen] = useState(false);
 
   const canRead = hasAnyPermission(['sales.read', 'orders.read', 'reports.sensitive.view']);
   const canReturn = hasPermission('returns.create');
   const canRefund = hasPermission('refunds.authorize');
+  const canQuickSale =
+    hasPermission('orders.create') &&
+    hasPermission('orders.payment.record') &&
+    hasPermission('orders.prepare') &&
+    hasPermission('orders.deliver');
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -295,7 +302,13 @@ export function SalesPage() {
             Ventas inmutables reconocidas al entregar · Inspección de inventario separada del reembolso financiero.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          {canQuickSale ? (
+            <Button size="sm" disabled={!isOnline} onClick={() => setQuickSaleOpen(true)}>
+              <ShoppingCart className="h-4 w-4" />
+              Nueva venta
+            </Button>
+          ) : null}
           <Button size="sm" variant={tab === 'sales' ? 'primary' : 'outline'} onClick={() => setTab('sales')}>
             Ventas ({totalCount})
           </Button>
@@ -333,7 +346,15 @@ export function SalesPage() {
           ) : sales.length === 0 ? (
             <EmptyState
               title="Sin ventas confirmadas aún"
-              description="Confirma la entrega completa de un pedido en estado Listo para generar una venta."
+              description="Registra una venta rápida directamente aquí o entrega un pedido programado."
+              action={
+                canQuickSale ? (
+                  <Button size="sm" disabled={!isOnline} onClick={() => setQuickSaleOpen(true)}>
+                    <Plus className="h-4 w-4" />
+                    Nueva venta
+                  </Button>
+                ) : undefined
+              }
             />
           ) : (
             <Card>
@@ -660,6 +681,16 @@ export function SalesPage() {
           </form>
         </div>
       ) : null}
+      <QuickSaleModal
+        open={quickSaleOpen}
+        onClose={() => setQuickSaleOpen(false)}
+        onCompleted={(saleId) => {
+          setQuickSaleOpen(false);
+          setFeedback('Venta registrada y cobrada correctamente.');
+          void loadData();
+          void openSaleDetail(saleId);
+        }}
+      />
     </div>
   );
 }

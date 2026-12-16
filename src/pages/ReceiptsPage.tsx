@@ -298,7 +298,13 @@ export function ReceiptsPage() {
                   <CardDescription>{sh.supplier_name} · {sh.warehouse_name}</CardDescription>
                 </div>
                 <Badge variant={sh.open_receipt_status === 'with_differences' ? 'warning' : 'info'}>
-                  {sh.open_receipt_status ?? sh.shipment_status}
+                  {sh.open_receipt_status === 'with_differences'
+                    ? 'Observado (con diferencias)'
+                    : sh.open_receipt_status === 'counting'
+                      ? 'En conteo'
+                      : sh.shipment_status === 'partially_received'
+                        ? 'Recibido parcial'
+                        : 'Despachado (pendiente)'}
                 </Badge>
               </CardHeader>
               <CardContent className="flex items-center justify-between text-xs text-slate-600">

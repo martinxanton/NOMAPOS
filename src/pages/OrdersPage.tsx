@@ -3,8 +3,10 @@ import { Link } from 'react-router-dom';
 import { CalendarClock, CheckCircle2, Clock, CreditCard, Plus, Search, Trash2, X, XCircle } from 'lucide-react';
 import { supabase } from '@/lib/supabase';
 import { createIdempotencyKey, formatLimaDateTime, formatPEN } from '@/lib/format';
+import { validateNegotiatedSalePrice } from '@/lib/landedCost';
 import { useAuth } from '@/contexts/AuthContext';
 import { ProductPicker, type PickedProduct } from '@/components/ProductPicker';
+import { QuickSaleModal } from '@/components/QuickSaleModal';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/Card';
@@ -67,6 +69,9 @@ interface OrderDetailPayload {
     reserved_qty: number;
     presale_allocated_qty: number;
     unit_price: number;
+    list_price?: number | null;
+    min_price_snapshot?: number | null;
+    price_override_reason?: string | null;
     line_total: number;
     line_status: string;
   }[];
@@ -151,8 +156,9 @@ export function OrdersPage() {
   const [delFee, setDelFee] = useState('0');
   const [reqDeliveryAt, setReqDeliveryAt] = useState('');
   const [orderNotes, setOrderNotes] = useState('');
-  const [lines, setLines] = useState<{ product: PickedProduct | null; quantity: string; unit_price: string }[]>([]);
+  const [lines, setLines] = useState<{ product: PickedProduct | null; quantity: string; unit_price: string; price_override_reason: string }[]>([]);
   const [creating, setCreating] = useState(false);
+  const [quickSaleOpen, setQuickSaleOpen] = useState(false);
 
   // Cliente y dirección inline
   const [inlineCustOpen, setInlineCustOpen] = useState(false);
@@ -184,6 +190,7 @@ export function OrdersPage() {
   const canRecordPayment = hasPermission('orders.payment.record');
   const canPrepare = hasPermission('orders.prepare');
   const canDeliver = hasPermission('orders.deliver');
+  const canQuickSale = canCreate && canRecordPayment && canPrepare && canDeliver;
   const canRescheduleCancel = hasPermission('orders.reschedule_cancel');
   const canRefund = hasPermission('refunds.authorize');
 
@@ -314,15 +321,28 @@ export function OrdersPage() {
     setError(null);
     setFeedback(null);
     try {
-      const validLines = lines
-        .filter((l) => l.product && Number(l.quantity) > 0)
-        .map((l) => ({
-          product_id: l.product!.id,
-          quantity: Number(l.quantity),
-          unit_price: Number(l.unit_price || 0),
-          sourcing_type: sourcingMode,
-        }));
-      if (validLines.length === 0) throw new Error('Agrega al menos un producto al pedido.');
+      const activeLines = lines.filter((l) => l.product && Number(l.quantity) > 0);
+      if (activeLines.length === 0) throw new Error('Agrega al menos un producto al pedido.');
+
+      for (const l of activeLines) {
+        const minAllowed = Number(l.product!.min_sale_price ?? l.product!.reference_cost ?? 0);
+        const check = validateNegotiatedSalePrice(
+          Number(l.unit_price || 0),
+          Number(l.product!.sale_price || 0),
+          minAllowed
+        );
+        if (!check.valid) {
+          throw new Error(`${l.product!.name}: ${check.reason}`);
+        }
+      }
+
+      const validLines = activeLines.map((l) => ({
+        product_id: l.product!.id,
+        quantity: Number(l.quantity),
+        unit_price: Number(l.unit_price || 0),
+        price_override_reason: l.price_override_reason.trim() || null,
+        sourcing_type: sourcingMode,
+      }));
 
       let finalAddressId = fulfillmentType === 'delivery' && customerMode === 'existing' ? (selectedAddressId || null) : null;
       if (
@@ -525,6 +545,11 @@ export function OrdersPage() {
               Procesar vencimientos 48h
             </Button>
           ) : null}
+          {canQuickSale ? (
+            <Button size="sm" variant="secondary" disabled={!isOnline} onClick={() => setQuickSaleOpen(true)}>
+              Venta rápida
+            </Button>
+          ) : null}
           {canCreate ? (
             <Button
               size="sm"
@@ -543,7 +568,7 @@ export function OrdersPage() {
                 setDelFee('0');
                 setReqDeliveryAt('');
                 setOrderNotes('');
-                setLines([{ product: null, quantity: '1', unit_price: '0' }]);
+                setLines([{ product: null, quantity: '1', unit_price: '0', price_override_reason: '' }]);
                 setInlineCustOpen(false);
                 setNewOpen(true);
               }}
@@ -895,57 +920,93 @@ export function OrdersPage() {
                   size="sm"
                   variant="outline"
                   onClick={() =>
-                    setLines((prev) => [...prev, { product: null, quantity: '1', unit_price: '0' }])
+                    setLines((prev) => [...prev, { product: null, quantity: '1', unit_price: '0', price_override_reason: '' }])
                   }
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Agregar línea
                 </Button>
               </div>
-              {lines.map((line, idx) => (
-                <div key={idx} className="grid gap-2 rounded-lg border border-slate-200 p-2 sm:grid-cols-12">
-                  <div className="sm:col-span-6">
-                    <ProductPicker
-                      selected={line.product}
-                      priceMode="sale"
-                      onSelect={(prod) =>
-                        setLines((prev) =>
-                          prev.map((row, i) =>
-                            i === idx ? { ...row, product: prod, unit_price: String(prod.sale_price ?? row.unit_price) } : row
+              {lines.map((line, idx) => {
+                const minAllowed = Number(line.product?.min_sale_price ?? line.product?.reference_cost ?? 0);
+                const listPrice = Number(line.product?.sale_price ?? 0);
+                const priceCheck = line.product
+                  ? validateNegotiatedSalePrice(Number(line.unit_price || 0), listPrice, minAllowed)
+                  : null;
+                return (
+                  <div key={idx} className="grid gap-2 rounded-lg border border-slate-200 p-2 sm:grid-cols-12">
+                    <div className="sm:col-span-6">
+                      <ProductPicker
+                        selected={line.product}
+                        priceMode="sale"
+                        onSelect={(prod) =>
+                          setLines((prev) =>
+                            prev.map((row, i) =>
+                              i === idx
+                                ? { ...row, product: prod, unit_price: String(prod.sale_price ?? row.unit_price) }
+                                : row
+                            )
                           )
-                        )
+                        }
+                      />
+                    </div>
+                    <Input
+                      type="number"
+                      step="0.001"
+                      min="0.001"
+                      value={line.quantity}
+                      onChange={(e) =>
+                        setLines((prev) => prev.map((row, i) => (i === idx ? { ...row, quantity: e.target.value } : row)))
                       }
+                      className="h-9 sm:col-span-2"
                     />
+                    <Input
+                      type="number"
+                      step="0.01"
+                      min={minAllowed > 0 ? minAllowed : 0}
+                      value={line.unit_price}
+                      onChange={(e) =>
+                        setLines((prev) => prev.map((row, i) => (i === idx ? { ...row, unit_price: e.target.value } : row)))
+                      }
+                      className={`h-9 sm:col-span-3 ${priceCheck && !priceCheck.valid ? 'border-rose-400 bg-rose-50' : ''}`}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                      className="flex items-center justify-center text-slate-400 hover:text-rose-600 sm:col-span-1"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                    {line.product ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] sm:col-span-12">
+                        <span className="text-slate-500">
+                          Lista: <strong>{formatPEN(listPrice)}</strong> · Mínimo (compra + gastos):{' '}
+                          <strong className="text-slate-800">{formatPEN(minAllowed)}</strong>
+                        </span>
+                        {priceCheck && !priceCheck.valid ? (
+                          <span className="font-medium text-rose-600">{priceCheck.reason}</span>
+                        ) : priceCheck?.isBelowListPrice ? (
+                          <div className="flex flex-1 items-center justify-end gap-2">
+                            <Badge variant="warning">Precio negociado (≥ mínimo)</Badge>
+                            <Input
+                              className="h-7 max-w-[200px] text-[11px]"
+                              placeholder="Motivo opcional (ej. cliente frecuente)"
+                              value={line.price_override_reason}
+                              onChange={(e) =>
+                                setLines((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, price_override_reason: e.target.value } : row
+                                  )
+                                )
+                              }
+                            />
+                          </div>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
-                  <Input
-                    type="number"
-                    step="0.001"
-                    min="0.001"
-                    value={line.quantity}
-                    onChange={(e) =>
-                      setLines((prev) => prev.map((row, i) => (i === idx ? { ...row, quantity: e.target.value } : row)))
-                    }
-                    className="h-9 sm:col-span-2"
-                  />
-                  <Input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={line.unit_price}
-                    onChange={(e) =>
-                      setLines((prev) => prev.map((row, i) => (i === idx ? { ...row, unit_price: e.target.value } : row)))
-                    }
-                    className="h-9 sm:col-span-3"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                    className="flex items-center justify-center text-slate-400 hover:text-rose-600 sm:col-span-1"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="grid gap-2 sm:grid-cols-2">
@@ -1036,7 +1097,16 @@ export function OrdersPage() {
                     </td>
                     <td className="py-2 pr-3 text-right">{Number(it.quantity)}</td>
                     <td className="py-2 pr-3 text-right font-semibold text-emerald-700">{Number(it.reserved_qty)}</td>
-                    <td className="py-2 pr-3 text-right">{formatPEN(it.unit_price)}</td>
+                    <td className="py-2 pr-3 text-right">
+                      <span>{formatPEN(it.unit_price)}</span>
+                      {it.list_price && Number(it.unit_price) < Number(it.list_price) ? (
+                        <p className="text-[10px] text-amber-700">
+                          Lista {formatPEN(it.list_price)}
+                          {it.min_price_snapshot ? ` · Mín ${formatPEN(it.min_price_snapshot)}` : ''}
+                          {it.price_override_reason ? ` · ${it.price_override_reason}` : ''}
+                        </p>
+                      ) : null}
+                    </td>
                     <td className="py-2 text-right font-medium">{formatPEN(it.line_total)}</td>
                   </tr>
                 ))}
@@ -1146,6 +1216,16 @@ export function OrdersPage() {
           </div>
         </div>
       ) : null}
+      <QuickSaleModal
+        open={quickSaleOpen}
+        onClose={() => setQuickSaleOpen(false)}
+        onCompleted={(saleId) => {
+          setQuickSaleOpen(false);
+          setLastCreatedSaleId(saleId);
+          setFeedback('Venta rápida registrada y cobrada correctamente.');
+          void loadOrders();
+        }}
+      />
     </div>
   );
 }
